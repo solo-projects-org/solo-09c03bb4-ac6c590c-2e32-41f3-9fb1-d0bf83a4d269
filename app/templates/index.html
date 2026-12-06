@@ -32,7 +32,7 @@
 
 {% if error %}
 <div class="error-box">
-  <strong>整批已退回，原表继续供数。</strong> {{ error.message }}
+  {% if batch %}<strong>整批已退回，原表继续供数。</strong>{% endif %} {{ error.message }}
   {% if error.products %}
   <ul>{% for p in error.products %}<li>{{ p }}</li>{% endfor %}</ul>
   {% endif %}
@@ -58,13 +58,17 @@
   <p class="muted">
     CSV 列：商品,成分,标示份重,每份含量,每百克含量（UTF-8，克数按原始小数位读取）。<br>
     样例：<a href="{{ url_for('sample_csv', name='valid') }}">sample_valid.csv</a>（可通过校验）、
-    <a href="{{ url_for('sample_csv', name='invalid') }}">sample_invalid.csv</a>（含不相容商品，演示整批退回）
+    <a href="{{ url_for('sample_csv', name='invalid') }}">sample_invalid.csv</a>（含不相容商品，演示整批退回）、
+    <a href="{{ url_for('sample_csv', name='large') }}">sample_large.csv</a>（201 行，演示第 200 行之后的标签如何影响出数）
   </p>
   <form class="inline" method="post" action="{{ url_for('load_sample', name='valid') }}">
     <button type="submit">一键载入有效样例</button>
   </form>
   <form class="inline" method="post" action="{{ url_for('load_sample', name='invalid') }}">
     <button type="submit">试用无效样例（看退回提示）</button>
+  </form>
+  <form class="inline" method="post" action="{{ url_for('load_sample', name='large') }}">
+    <button type="submit">载入 201 行样例（看 200 行之后的影响）</button>
   </form>
 </section>
 
@@ -94,7 +98,7 @@
     </tr>
     {% endfor %}
   </table>
-  {% if truncated %}<p class="muted">仅预览前 200 行，完整结果请下载 CSV。</p>{% endif %}
+  {% if truncated %}<p class="muted">仅预览前 200 行；预览取数包含这些行所属商品在第 200 行之后的全部成分标签。</p>{% endif %}
 </section>
 {% endif %}
 

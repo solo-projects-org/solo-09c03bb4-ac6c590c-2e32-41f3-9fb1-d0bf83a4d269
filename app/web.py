@@ -2,8 +2,12 @@
 
 供数语义：
 - 新批次只有在全部商品都相容时才原子生效；任一商品不相容则整批退回，原批次继续供数。
-- 生效批次切换是单个事务，下载在请求开始时取一次快照（生效批次 + 其全部行），
-  因此换报期间下载不中断，且每份下载文件只含开始取数时已生效的那一批。
+- 生效批次切换是单个事务，预览/下载在请求开始时取一次快照（生效批次 + 其全部行），
+  因此换报期间取数不中断，且每次取数只含开始取数时已生效的那一批。
+- 预览按原行序只显示前 200 行、只取这些行里的商品；但每个商品的相容份重区间
+  由该批中它的全部标签（含第 200 行之后的行）求出。
+- 每批每商品的精确份重区间缓存在 SQLite，预览与下载共用；换精度或换进程
+  时直接复用，只为缺区间的商品补算。
 """
 from __future__ import annotations
 
@@ -11,6 +15,7 @@ import os
 import sqlite3
 import time
 from datetime import datetime
+from fractions import Fraction
 from pathlib import Path
 
 from flask import (
@@ -25,18 +30,18 @@ from flask import (
     url_for,
 )
 
-from .core import format_decimal, validate_products
+from .core import compatible_serving_interval, format_decimal, validate_products
 from .csvio import (
     CsvError,
     build_output_csv,
-    compute_outputs,
+    outputs_from_intervals,
     parse_label_csv,
     row_from_record,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
 SAMPLE_DIR = BASE_DIR / "samples"
-SAMPLE_NAMES = ("valid", "invalid")
+SAMPLE_NAMES = ("valid", "invalid", "large")
 DEFAULT_DB = BASE_DIR / "data" / "nutrition.db"
 MAX_PRECISION = 3
 PREVIEW_LIMIT = 200
@@ -61,6 +66,16 @@ CREATE TABLE IF NOT EXISTS label_rows (
     per_100g TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_label_rows_batch ON label_rows(batch_id);
+-- 每批每商品的精确份重区间缓存（旧数据卷无此表时自动补建，
+-- 旧批次首次读取时按需补算并写入）。区间以 Fraction 文本精确保存，
+-- 上界为 "None"（空值）表示无上界。
+CREATE TABLE IF NOT EXISTS batch_product_intervals (
+    batch_id INTEGER NOT NULL REFERENCES batches(id),
+    product TEXT NOT NULL,
+    w_lo TEXT NOT NULL,
+    w_hi TEXT,
+    PRIMARY KEY (batch_id, product)
+);
 """
 
 
@@ -72,7 +87,10 @@ def connect(db_path):
 
 
 def init_db(db_path):
-    """建库建表。多进程同时首次启动时可能互相短暂锁定，重试若干次。"""
+    """建库建表。多进程同时首次启动时可能互相短暂锁定，重试若干次。
+
+    使用 IF NOT EXISTS，旧数据卷里的既有表和数据不受影响，只补建缺失的表。
+    """
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     delay = 0.1
     for attempt in range(20):
@@ -113,8 +131,8 @@ def snapshot_active_batch(db_path):
         con.close()
 
 
-def activate_batch(db_path, label_rows, filename, source="upload"):
-    """把校验通过的一整批原子地切换为生效批次。"""
+def activate_batch(db_path, label_rows, intervals, filename, source="upload"):
+    """把校验通过的一整批原子地切换为生效批次，并写入各商品份重区间。"""
     con = connect(db_path)
     try:
         con.execute("BEGIN IMMEDIATE")
@@ -146,6 +164,14 @@ def activate_batch(db_path, label_rows, filename, source="upload"):
                 for r in label_rows
             ],
         )
+        con.executemany(
+            "INSERT INTO batch_product_intervals(batch_id, product, w_lo, w_hi)"
+            " VALUES (?,?,?,?)",
+            [
+                (batch_id, product, str(lo), None if hi is None else str(hi))
+                for product, (lo, hi) in intervals.items()
+            ],
+        )
         con.commit()
         return batch_id
     except Exception:
@@ -163,6 +189,80 @@ def list_batches(db_path, limit=20):
         ).fetchall()
     finally:
         con.close()
+
+
+def _parse_interval_text(lo_text, hi_text):
+    hi = None if hi_text is None else Fraction(hi_text)
+    return Fraction(lo_text), hi
+
+
+def load_stored_intervals(db_path, batch_id, products):
+    """读取该批次已缓存的份重区间，只返回 products 中已有缓存者。"""
+    con = connect(db_path)
+    try:
+        rows = con.execute(
+            "SELECT product, w_lo, w_hi FROM batch_product_intervals WHERE batch_id=?",
+            (batch_id,),
+        ).fetchall()
+    finally:
+        con.close()
+    return {
+        r["product"]: _parse_interval_text(r["w_lo"], r["w_hi"])
+        for r in rows
+        if r["product"] in products
+    }
+
+
+def store_intervals(db_path, batch_id, batch_rows, intervals):
+    """把补算出的区间幂等写回缓存；不覆盖已有行，并发补算结果一致时无副作用。"""
+    products = {r["product"] for r in batch_rows}
+    con = connect(db_path)
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        con.executemany(
+            "INSERT OR IGNORE INTO batch_product_intervals"
+            " (batch_id, product, w_lo, w_hi) VALUES (?,?,?,?)",
+            [
+                (batch_id, p, str(lo), None if hi is None else str(hi))
+                for p, (lo, hi) in intervals.items()
+                if p in products
+            ],
+        )
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
+    finally:
+        con.close()
+
+
+def resolve_intervals(db_path, batch_id, rows, products):
+    """取得指定商品的精确份重区间：先读缓存，只为缺区间的商品补算。
+
+    区间只由商品自身的全部成分标签决定，缓存按批次隔离。因此预览取到的
+    前 200 行之外的标签也参与该商品区间求解；已缓存的商品在换精度、换
+    Web 进程、重新取数时都可直接复用，无需重算。
+    """
+    stored = load_stored_intervals(db_path, batch_id, products)
+    missing = products - stored.keys()
+    if not missing:
+        return stored
+    by_product = {}
+    for r in rows:
+        if r["product"] in missing:
+            by_product.setdefault(r["product"], []).append(row_from_record(r))
+    computed = {}
+    for product, prows in by_product.items():
+        iv = compatible_serving_interval(prows)
+        if iv is not None:
+            computed[product] = iv
+    stored.update(computed)
+    if computed:
+        try:
+            store_intervals(db_path, batch_id, rows, computed)
+        except sqlite3.OperationalError:
+            pass  # 缓存写失败不影响本次出数，下次取数时再补算
+    return stored
 
 
 def parse_precision(raw):
@@ -184,13 +284,23 @@ def create_app(db_path=None):
     def db():
         return app.config["DB_PATH"]
 
-    def render_index(precision=1, error=None, status=200):
+    def render_index(precision=1, error=None, status=200, filename=None):
         batch, rows = snapshot_active_batch(db())
         preview = None
         truncated = False
+        if error is None and batch is None and filename is not None:
+            error = {
+                "message": f"文件 {filename} 已整批退回（未生效），当前没有生效的批次。"
+            }
+            status = 400
         if batch is not None:
-            label_rows = [row_from_record(r) for r in rows]
-            _intervals, outputs = compute_outputs(label_rows, precision)
+            # 预览按原行序只展示前 200 行；取数只针对这些行里出现的商品，
+            # 但区间求解用该批该商品的全部标签（含 200 行之后的行）。
+            preview_records = rows[:PREVIEW_LIMIT]
+            preview_rows = [row_from_record(r) for r in preview_records]
+            products = {lr.product for lr in preview_rows}
+            intervals = resolve_intervals(db(), batch["id"], rows, products)
+            outputs = outputs_from_intervals(preview_rows, intervals, precision)
             preview = [
                 {
                     "product": lr.product,
@@ -200,10 +310,9 @@ def create_app(db_path=None):
                     "per_100g": lr.per_100g_text,
                     "result": "" if out is None else format_decimal(out, precision),
                 }
-                for lr, out in zip(label_rows, outputs)
+                for lr, out in zip(preview_rows, outputs)
             ]
-            truncated = len(preview) > PREVIEW_LIMIT
-            preview = preview[:PREVIEW_LIMIT]
+            truncated = len(rows) > PREVIEW_LIMIT
         return (
             render_template(
                 "index.html",
@@ -223,12 +332,20 @@ def create_app(db_path=None):
         try:
             text = data.decode("utf-8-sig")
         except UnicodeDecodeError:
-            return render_index(error={"message": "文件编码不是 UTF-8，无法读取。"}, status=400)
+            return render_index(
+                error={"message": "文件编码不是 UTF-8，无法读取。"},
+                status=400,
+                filename=filename,
+            )
         try:
             label_rows = parse_label_csv(text)
         except CsvError as e:
-            return render_index(error={"message": f"CSV 解析失败：{e}"}, status=400)
-        _intervals, incompatible = validate_products(label_rows)
+            return render_index(
+                error={"message": f"CSV 解析失败：{e}"},
+                status=400,
+                filename=filename,
+            )
+        intervals, incompatible = validate_products(label_rows)
         if incompatible:
             return render_index(
                 error={
@@ -236,8 +353,9 @@ def create_app(db_path=None):
                     "products": incompatible,
                 },
                 status=400,
+                filename=filename,
             )
-        batch_id = activate_batch(db(), label_rows, filename, source)
+        batch_id = activate_batch(db(), label_rows, intervals, filename, source)
         flash(
             f"批次 #{batch_id} 已生效：{filename}"
             f"（{len({r.product for r in label_rows})} 个商品，{len(label_rows)} 行）",
@@ -288,7 +406,11 @@ def create_app(db_path=None):
         if batch is None:
             return "当前没有生效的批次，请先上传或载入样例。", 404
         label_rows = [row_from_record(r) for r in rows]
-        _intervals, outputs = compute_outputs(label_rows, precision)
+        # 已缓存区间的商品直接复用，只为本批缺区间的商品补算
+        intervals = resolve_intervals(
+            db(), batch["id"], rows, {lr.product for lr in label_rows}
+        )
+        outputs = outputs_from_intervals(label_rows, intervals, precision)
         text = build_output_csv(label_rows, outputs, precision)
         filename = f"per100g_batch{batch['id']}_p{precision}.csv"
         return Response(

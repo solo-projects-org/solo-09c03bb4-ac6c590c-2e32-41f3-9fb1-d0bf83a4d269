@@ -93,13 +93,12 @@ def row_from_record(rec):
     )
 
 
-def compute_outputs(label_rows, precision):
-    """对一批标签逐行求每百克含量在给定精度下的一致舍入值。
+def outputs_from_intervals(label_rows, intervals, precision):
+    """用已求出的商品份重区间逐行计算每百克含量的一致舍入值。
 
-    返回 (intervals, outputs)：outputs 与 label_rows 对齐，
-    元素为 Fraction（一致取值）或 None（留空）。
+    intervals 为 {商品: (w_lo, w_hi)}，只按每行自身数据与所属商品的区间计算；
+    outputs 与 label_rows 对齐，元素为 Fraction（一致取值）或 None（留空）。
     """
-    intervals, _incompatible = validate_products(label_rows)
     outputs = []
     for lr in label_rows:
         iv = intervals.get(lr.product)
@@ -108,7 +107,17 @@ def compute_outputs(label_rows, precision):
             continue
         lo, hi = per_100g_interval(lr, iv)
         outputs.append(consistent_rounding(lo, hi, precision))
-    return intervals, outputs
+    return outputs
+
+
+def compute_outputs(label_rows, precision):
+    """对一批标签逐行求每百克含量在给定精度下的一致舍入值。
+
+    返回 (intervals, outputs)：outputs 与 label_rows 对齐，
+    元素为 Fraction（一致取值）或 None（留空）。
+    """
+    intervals, _incompatible = validate_products(label_rows)
+    return intervals, outputs_from_intervals(label_rows, intervals, precision)
 
 
 def build_output_csv(label_rows, outputs, precision):
